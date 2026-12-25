@@ -11,6 +11,8 @@
   "type": "module",
   "scripts": {
     "test": "node --test",
+    "check:glue": "node scripts/check-glue-budget.mjs",
+    "verify": "npm run check:glue && npm test",
     "preview:cost": "node scripts/preview-message-cost.mjs"
   },
   "devDependencies": {
