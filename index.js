@@ -7,7 +7,8 @@
  */
 
 import { createClientLogger, getSafeErrorContext } from './src/client-logger.js';
-import { CLIENT_VERSION, PROTOCOL_VERSION } from './src/constants.js';
+import { AI_STUDIO_SOURCE, CACHE_CONTROL, CLIENT_VERSION, PROTOCOL_VERSION, VERTEX_SOURCE } from './src/constants.js';
+import { createNeutralHostBridgeTransport, detectNeutralHostBridge } from './src/host-bridge-adapter.js';
 import { createLocalizer } from './src/i18n.js';
 import {
     MODEL_POLICY_REFRESH_INTERVAL_MS,
@@ -38,6 +39,7 @@ let openAiBridgeUi = null;
 let gemini4Host = null;
 let publicApi = null;
 let uninstallPublicApi = null;
+let neutralBridgeRuntime = null;
 
 globalThis.vertexPayGoGemini4GenerateInterceptor = chat => gemini4Host?.captureMessages(chat);
 
@@ -69,6 +71,116 @@ async function waitForVertexControls(timeoutMs = 10_000, localize = createLocali
         });
         observer.observe(document.documentElement, { childList: true, subtree: true });
     });
+}
+
+function resolveGoogleEndpointSource(url) {
+    const host = String(url?.hostname || '').toLowerCase();
+    if (host === 'aiplatform.googleapis.com' || host.endsWith('-aiplatform.googleapis.com') || host.endsWith('.aiplatform.googleapis.com')) {
+        return VERTEX_SOURCE;
+    }
+    if (host === 'generativelanguage.googleapis.com') {
+        return AI_STUDIO_SOURCE;
+    }
+    return null;
+}
+
+export async function resolveRuntimeTransportFallback({
+    serverClient,
+    host = globalThis,
+    logger = null,
+    createTransport = createNeutralHostBridgeTransport,
+} = {}) {
+    try {
+        const health = await serverClient.checkHealth();
+        return {
+            mode: 'server',
+            health,
+            healthError: null,
+            bridgeProbe: null,
+            neutralTransport: null,
+        };
+    } catch (healthError) {
+        const bridgeProbe = detectNeutralHostBridge(host);
+        if (bridgeProbe.available) {
+            const neutralTransport = createTransport({ bridge: bridgeProbe.bridge });
+            logger?.event?.('info', 'transport.neutral_host_bridge_fallback', {
+                phase: 'ready',
+                reason: 'server_health_unavailable',
+                capabilities: bridgeProbe.capabilities,
+            });
+            return {
+                mode: 'neutral-host-bridge',
+                health: null,
+                healthError,
+                bridgeProbe,
+                neutralTransport,
+            };
+        }
+        logger?.event?.('warn', 'transport.neutral_host_bridge_unavailable', {
+            phase: 'unavailable',
+            reason: bridgeProbe.reason,
+            ...getSafeErrorContext(healthError),
+        });
+        return {
+            mode: 'server',
+            health: null,
+            healthError,
+            bridgeProbe,
+            neutralTransport: null,
+        };
+    }
+}
+
+export function createNeutralBridgeFetchWrapper({
+    baseFetch,
+    neutralTransport,
+    stateProvider,
+    origin = globalThis.location?.origin ?? 'http://localhost',
+} = {}) {
+    if (typeof baseFetch !== 'function') {
+        throw new TypeError('baseFetch is required.');
+    }
+    if (!neutralTransport || typeof neutralTransport.send !== 'function') {
+        throw new TypeError('neutralTransport.send is required.');
+    }
+    return async function neutralBridgeFetch(input, init) {
+        const rawUrl = typeof input === 'string' || input instanceof URL ? input : input?.url;
+        let parsedUrl;
+        try {
+            parsedUrl = new URL(rawUrl, origin);
+        } catch {
+            return baseFetch.call(this, input, init);
+        }
+        const source = resolveGoogleEndpointSource(parsedUrl);
+        const method = String(init?.method ?? input?.method ?? 'GET').toUpperCase();
+        if (!source || method !== 'POST') {
+            return baseFetch.call(this, input, init);
+        }
+        const rawBody = init?.body ?? (typeof input?.clone === 'function' ? await input.clone().text() : undefined);
+        if (typeof rawBody !== 'string') {
+            return baseFetch.call(this, input, init);
+        }
+        let parsedBody;
+        try {
+            parsedBody = JSON.parse(rawBody);
+        } catch {
+            return baseFetch.call(this, input, init);
+        }
+        const state = typeof stateProvider === 'function' ? (stateProvider() || {}) : {};
+        return neutralTransport.send({
+            url: parsedUrl.toString(),
+            method,
+            headers: init?.headers ?? input?.headers ?? {},
+            body: parsedBody,
+            policy: {
+                source,
+                tier: state.tier || 'standard',
+                payGoOnly: source === VERTEX_SOURCE && Boolean(state.paygoOnly),
+                disableCacheWrite: state.cacheControl === CACHE_CONTROL.OFF,
+            },
+            signal: init?.signal ?? input?.signal,
+        });
+    };
 }
 
 export async function init() {
@@ -125,6 +237,11 @@ export async function init() {
             deliveryEnabled: false,
         });
         clientLogger.event('info', 'extension.init_started', { phase: 'started' });
+        const runtimeFallbackPromise = resolveRuntimeTransportFallback({
+            serverClient,
+            host: globalThis,
+            logger: clientLogger,
+        });
 
         const restoredPolicy = restoreCachedModelPolicy({ logger: clientLogger });
         clientLogger.event('info', 'policy.restore_completed', {
@@ -134,6 +251,8 @@ export async function init() {
             ...getSafeErrorContext(restoredPolicy.error),
         });
         await waitForVertexControls(10_000, localize);
+        const runtimeFallback = await runtimeFallbackPromise;
+        neutralBridgeRuntime = runtimeFallback.mode === 'neutral-host-bridge' ? runtimeFallback : null;
         gemini4Host = await installGemini4HostCompatibility({ context });
 
         costContext = createCostContext({ getContext: () => globalThis.SillyTavern.getContext() });
@@ -194,7 +313,7 @@ export async function init() {
         });
 
         publicApi = createPublicApi({
-            mode: 'server',
+            mode: neutralBridgeRuntime ? 'neutral-host-bridge' : 'server',
             getState: controller.getState,
             serverClient,
             usageReader: serverClient,
@@ -224,7 +343,14 @@ export async function init() {
             onPrepared: publicApi.emitPrepared,
         });
         if (baseFetch) {
-            activeFetch = transportTarget.fetch;
+            activeFetch = neutralBridgeRuntime?.neutralTransport
+                ? createNeutralBridgeFetchWrapper({
+                    baseFetch: transportTarget.fetch,
+                    neutralTransport: neutralBridgeRuntime.neutralTransport,
+                    stateProvider: controller.getState,
+                    origin: globalThis.location.origin,
+                })
+                : transportTarget.fetch;
         }
 
         const eventName = context.eventTypes.CHAT_COMPLETION_SETTINGS_READY;
@@ -264,6 +390,7 @@ export async function init() {
         resetFetchBridge?.();
         uninstallPublicApi?.();
         uninstallPublicApi = null;
+        neutralBridgeRuntime = null;
         publicApi?.destroy();
         publicApi = null;
         gemini4Host?.cleanup();
@@ -290,6 +417,10 @@ export async function init() {
 
 export function getControllerForDebug() {
     return controller;
+}
+
+export function getNeutralBridgeRuntimeForDebug() {
+    return neutralBridgeRuntime;
 }
 
 export function installLegacyActivationFallback({
