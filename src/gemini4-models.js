@@ -25,12 +25,8 @@ export function supportsCacheControlModel(model) {
     return /^gemini-(?:4-|helium(?:$|-))/u.test(normalized);
 }
 
-// Servers that predate nativeGemini4Models only accept Argon natively.
-const LEGACY_SERVER_MODELS = Object.freeze(['gemini-4-argon', 'gemini-4-argon-cyber-permissive']);
-
 /** Whether a prepare response comes from a server that natively serves this model. */
 export function serverSupportsNativeGemini4(prepared, model) {
     if (prepared?.nativeGemini4 !== true) return false;
-    const models = Array.isArray(prepared.nativeGemini4Models) ? prepared.nativeGemini4Models : LEGACY_SERVER_MODELS;
-    return models.includes(model);
+    return Array.isArray(prepared.nativeGemini4Models) && prepared.nativeGemini4Models.includes(model);
 }

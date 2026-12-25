@@ -10,13 +10,6 @@ const NUMERIC_PRICE_FIELDS = [
     'input', 'cachedInput', 'cacheWriteInput', 'output', 'longContextThreshold',
     'longInput', 'longCachedInput', 'longOutput', 'cacheWriteMinTokens',
 ];
-const LEGACY_PRICE_FIELDS = [
-    'input', 'cachedInput', 'output', 'longContextThreshold',
-    'longInput', 'longCachedInput', 'longOutput',
-];
-const EXTENDED_PRICE_FIELDS = [
-    'cacheWriteInput', 'cacheWriteEffectiveFrom', 'cacheWriteMinTokens',
-];
 
 export const UNASSIGNED_CREDENTIAL_ID = '__unassigned__';
 
@@ -93,21 +86,6 @@ export function normalizePrice(price) {
     const longCount = longFields.filter(field => normalized[field] !== undefined).length;
     if (longCount !== 0 && (longCount !== longFields.length || normalized.longContextThreshold === undefined)) return null;
     return normalized;
-}
-
-export function hasExtendedPriceFields(price) {
-    return Boolean(price && typeof price === 'object'
-        && EXTENDED_PRICE_FIELDS.some(field => price[field] !== undefined));
-}
-
-export function stripLegacyPrice(price) {
-    const normalized = normalizePrice(price);
-    if (!normalized) return null;
-    const legacy = {};
-    for (const field of LEGACY_PRICE_FIELDS) {
-        if (normalized[field] !== undefined) legacy[field] = normalized[field];
-    }
-    return legacy;
 }
 
 /**

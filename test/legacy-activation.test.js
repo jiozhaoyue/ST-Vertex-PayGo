@@ -11,12 +11,12 @@ import assert from 'node:assert/strict';
 
 const originalDocument = globalThis.document;
 delete globalThis.document;
-const { installLegacyActivationFallback } = await import('../index.js');
+const { bootstrapExtension } = await import('../index.js');
 if (originalDocument !== undefined) globalThis.document = originalDocument;
 
-test('legacy activation fallback runs immediately after the document is ready', async () => {
+test('bootstrapExtension runs immediately after the document is ready', async () => {
     let calls = 0;
-    const installed = installLegacyActivationFallback({
+    const installed = bootstrapExtension({
         documentRef: { readyState: 'complete' },
         activate: () => { calls += 1; },
     });
@@ -26,7 +26,7 @@ test('legacy activation fallback runs immediately after the document is ready', 
     assert.equal(calls, 1);
 });
 
-test('legacy activation fallback waits for DOMContentLoaded while loading', async () => {
+test('bootstrapExtension waits for DOMContentLoaded while loading', async () => {
     let calls = 0;
     let listener;
     let options;
@@ -39,7 +39,7 @@ test('legacy activation fallback waits for DOMContentLoaded while loading', asyn
         },
     };
 
-    const installed = installLegacyActivationFallback({
+    const installed = bootstrapExtension({
         documentRef,
         activate: () => { calls += 1; },
     });
@@ -52,6 +52,6 @@ test('legacy activation fallback waits for DOMContentLoaded while loading', asyn
     assert.equal(calls, 1);
 });
 
-test('legacy activation fallback is inert without a document', () => {
-    assert.equal(installLegacyActivationFallback({ documentRef: undefined }), false);
+test('bootstrapExtension is inert without a document', () => {
+    assert.equal(bootstrapExtension({ documentRef: undefined }), false);
 });

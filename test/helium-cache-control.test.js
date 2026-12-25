@@ -180,7 +180,7 @@ test('cache write billing uses Google HQ Pacific Time (2027-01-12 PT) and respec
     assert.equal(msgSummary.cacheWriteDisabled, true);
 });
 
-test('request hook fails closed if server lacks cacheControl support for Gemini 4 / Helium, while serverClient degrades legacy usagePrice', async () => {
+test('request hook fails closed if server lacks cacheControl support for Gemini 4 / Helium, and serverClient surfaces usagePrice errors directly', async () => {
     const sent = [];
     const client = createServerClient({
         fetchImpl: async (_url, options) => {
@@ -202,21 +202,22 @@ test('request hook fails closed if server lacks cacheControl support for Gemini 
         },
     });
 
-    // When cacheControl is default, extended usagePrice degrades cleanly for older servers.
-    const preparedLegacy = await client.prepare({
-        protocolVersion: 3,
-        chat_completion_source: VERTEX_SOURCE,
-        model: 'gemini-helium',
-        stream: true,
-        tier: TIER.STANDARD,
-        paygoOnly: false,
-        vertexai_auth_mode: 'full',
-        vertexai_region: 'global',
-        usagePrice: { input: 1.5, cachedInput: 0.075, cacheWriteInput: 1.875, cacheWriteEffectiveFrom: '2027-01-12', cacheWriteMinTokens: 4096, output: 7.5 },
-    });
-    assert.equal(sent.length, 2);
-    assert.equal(sent[1].usagePrice.cacheWriteInput, undefined);
-    assert.equal(preparedLegacy.ticket, 'ticket_1234567890abcdef');
+    // No silent legacy stripping retry: server errors propagate directly.
+    await assert.rejects(
+        client.prepare({
+            protocolVersion: 3,
+            chat_completion_source: VERTEX_SOURCE,
+            model: 'gemini-helium',
+            stream: true,
+            tier: TIER.STANDARD,
+            paygoOnly: false,
+            vertexai_auth_mode: 'full',
+            vertexai_region: 'global',
+            usagePrice: { input: 1.5, cachedInput: 0.075, cacheWriteInput: 1.875, cacheWriteEffectiveFrom: '2027-01-12', cacheWriteMinTokens: 4096, output: 7.5 },
+        }),
+        { code: 'HTTP_ERROR', serverCode: 'INVALID_PREPARE_REQUEST' },
+    );
+    assert.equal(sent.length, 1);
 
     // When cacheControl is off for gemini-helium, an older server without supportsCacheControl is blocked fail-closed.
     const hook = createRequestHook({

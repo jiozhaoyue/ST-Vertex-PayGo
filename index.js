@@ -423,7 +423,7 @@ export function getNeutralBridgeRuntimeForDebug() {
     return neutralBridgeRuntime;
 }
 
-export function installLegacyActivationFallback({
+export function bootstrapExtension({
     documentRef = globalThis.document,
     activate = init,
     logger = console,
@@ -433,7 +433,7 @@ export function installLegacyActivationFallback({
     const run = () => {
         Promise.resolve()
             .then(activate)
-            .catch(error => logger.error('[Vertex PayGo] Legacy activation fallback failed.', error));
+            .catch(error => logger.error('[Vertex PayGo] Extension bootstrap failed.', error));
     };
 
     if (documentRef.readyState === 'loading') {
@@ -444,4 +444,4 @@ export function installLegacyActivationFallback({
     return true;
 }
 
-installLegacyActivationFallback();
+bootstrapExtension();

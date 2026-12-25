@@ -65,17 +65,18 @@ test('old server fails before generation instead of silently dropping Argon reas
     assert.equal(f.sent.length, 0);
 });
 
-test('a server without the advertised model list keeps Argon native and refuses Carbon before generation', async () => {
-    const legacy = { nativeGemini4Models: undefined };
-    const argon = fixture(legacy);
-    await argon.target.fetch(route, { method: 'POST', body: JSON.stringify(payload('vertexai', 'gemini-4-argon')) });
-    assert.equal(argon.sent[0].input, origin + GEMINI4_NATIVE_ROUTE);
-    for (const prepared of [legacy, { nativeGemini4Models: ['gemini-4-argon'] }]) {
-        const carbon = fixture(prepared);
-        await assert.rejects(carbon.target.fetch(route, { method: 'POST', body: JSON.stringify(payload('vertexai', 'gemini-4-carbon')) }),
+test('a server without the advertised model list refuses Gemini 4 models before generation', async () => {
+    const missingList = { nativeGemini4Models: undefined };
+    for (const model of ['gemini-4-argon', 'gemini-4-carbon']) {
+        const f = fixture(missingList);
+        await assert.rejects(f.target.fetch(route, { method: 'POST', body: JSON.stringify(payload('vertexai', model)) }),
             { code: 'GEMINI4_SERVER_UPGRADE_REQUIRED' });
-        assert.equal(carbon.sent.length, 0);
+        assert.equal(f.sent.length, 0);
     }
+    const argonOnly = fixture({ nativeGemini4Models: ['gemini-4-argon'] });
+    await assert.rejects(argonOnly.target.fetch(route, { method: 'POST', body: JSON.stringify(payload('vertexai', 'gemini-4-carbon')) }),
+        { code: 'GEMINI4_SERVER_UPGRADE_REQUIRED' });
+    assert.equal(argonOnly.sent.length, 0);
 });
 
 test('a Carbon-era server refuses Hydrogen before generation', async () => {
@@ -153,7 +154,7 @@ test('native Gemini 4 responses pass through the localizer while other routes st
     const target = { location: { origin }, fetch: async () => new Response(JSON.stringify({ error: { code: 'NATIVE_GEMINI_EMPTY_RESPONSE', message: 'English', details: { reason: 'SAFETY' } } }), { status: 502 }) };
     const hook = installRequestTransport({ context: {}, target, origin, localize: (key, parameters) => `${key}:${parameters.reason}`,
         stateProvider: () => ({ tier: 'standard', paygoOnly: false }),
-        serverClient: { prepare: async () => ({ proxyUrl: 'http://127.0.0.1:12345/proxy/ticket', proxySecret: 'mock-secret', nativeGemini4: true, nativeGeminiApiVersion: 'v1beta' }) } });
+        serverClient: { prepare: async () => ({ proxyUrl: 'http://127.0.0.1:12345/proxy/ticket', proxySecret: 'mock-secret', nativeGemini4: true, nativeGemini4Models: ['gemini-4-argon'], nativeGeminiApiVersion: 'v1beta' }) } });
     const body = payload('makersuite');
     hook(body);
     const response = await target.fetch(route, { method: 'POST', headers: {}, body: JSON.stringify(body) });
