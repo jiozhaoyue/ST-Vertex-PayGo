@@ -1,7 +1,7 @@
 #!/bin/sh
 # Portable entry point; installation logic lives in scripts/install.mjs.
 set -u
-script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd) || exit 1
+script_dir=; [ "$script_dir" = "$0" ] && script_dir=.; script_dir=$(CDPATH= cd -- "$script_dir" && pwd) || exit 1
 help=0
 host_arg=${PAYGO_HOST:-}
 prev_is_host=0

@@ -683,7 +683,7 @@ for (const legacy of ['detached', 'tag-without-metadata', 'missing-upstream', 'w
             const head = gitAt(f.backend, ['rev-parse', 'HEAD']);
             if (legacy.startsWith('detached') || legacy === 'tag-without-metadata') {
                 gitAt(f.backend, ['checkout', '--detach']);
-                const result = spawnSync('git', ['rev-parse', '--abbrev-ref', '@{u}'], { cwd: f.backend, encoding: 'utf8' });
+                const result = spawnSync('git', ['rev-parse', '--abbrev-ref', '@{u}'], { cwd: f.backend, encoding: 'utf8', env: { ...process.env, LC_ALL: 'C', LANG: 'C', LANGUAGE: '' } });
                 assert.notEqual(result.status, 0);
                 assert.match(result.stderr, /HEAD does not point to a branch/);
             }
