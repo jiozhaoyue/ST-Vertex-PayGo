@@ -9,6 +9,7 @@
 import { createClientLogger, getSafeErrorContext } from './src/client-logger.js';
 import { AI_STUDIO_SOURCE, CACHE_CONTROL, CLIENT_VERSION, PROTOCOL_VERSION, VERTEX_SOURCE } from './src/constants.js';
 import { createNeutralHostBridgeTransport, detectNeutralHostBridge } from './src/host-bridge-adapter.js';
+import { createLocalUsageStore, createNeutralClient, observeGoogleUsageResponse } from './src/local-usage-store.js';
 import { createLocalizer } from './src/i18n.js';
 import {
     MODEL_POLICY_REFRESH_INTERVAL_MS,
@@ -135,6 +136,11 @@ export function createNeutralBridgeFetchWrapper({
     baseFetch,
     neutralTransport,
     stateProvider,
+    localUsageStore = null,
+    captureUsageContext = () => null,
+    getUsagePrice = () => null,
+    onPrepared = null,
+    onUsageRecorded = null,
     origin = globalThis.location?.origin ?? 'http://localhost',
 } = {}) {
     if (typeof baseFetch !== 'function') {
@@ -167,18 +173,79 @@ export function createNeutralBridgeFetchWrapper({
             return baseFetch.call(this, input, init);
         }
         const state = typeof stateProvider === 'function' ? (stateProvider() || {}) : {};
-        return neutralTransport.send({
-            url: parsedUrl.toString(),
-            method,
-            headers: init?.headers ?? input?.headers ?? {},
-            body: parsedBody,
-            policy: {
-                source,
-                tier: state.tier || 'standard',
-                payGoOnly: source === VERTEX_SOURCE && Boolean(state.paygoOnly),
-                disableCacheWrite: state.cacheControl === CACHE_CONTROL.OFF,
+        const modelMatch = parsedUrl.pathname.match(/\/models\/([^:/]+)/);
+        const model = String(parsedBody?.model || (modelMatch ? decodeURIComponent(modelMatch[1]) : '') || '');
+        const isStream = /streamGenerateContent/i.test(parsedUrl.pathname)
+            || parsedUrl.searchParams.get('alt') === 'sse'
+            || Boolean(parsedBody?.stream);
+        const usageChatId = captureUsageContext?.() ?? null;
+        const usagePrice = getUsagePrice?.({ chat_completion_source: source, model }, state, {}) ?? null;
+        const cacheControl = state.cacheControl === CACHE_CONTROL.OFF ? CACHE_CONTROL.OFF : CACHE_CONTROL.DEFAULT;
+        const preparedRecord = localUsageStore?.recordPrepared?.({
+            chatId: usageChatId,
+            source,
+            model,
+            tier: state.tier || 'standard',
+            stream: isStream,
+            price: usagePrice,
+            cacheControl,
+        }) ?? null;
+        if (preparedRecord) {
+            try {
+                onPrepared?.(Object.freeze({
+                    usageId: preparedRecord.id,
+                    usageChatId,
+                    source,
+                    model,
+                    tier: state.tier || 'standard',
+                    paygoOnly: source === VERTEX_SOURCE && Boolean(state.paygoOnly),
+                    cacheControl,
+                    stream: isStream,
+                    nativeGemini4: false,
+                    nativeGeminiApiVersion: null,
+                    background: !usageChatId,
+                }));
+            } catch (err) {
+                console.warn('[Vertex PayGo] Prepare observer failed.', err);
+            }
+        }
+        let response;
+        try {
+            response = await neutralTransport.send({
+                url: parsedUrl.toString(),
+                method,
+                headers: init?.headers ?? input?.headers ?? {},
+                body: parsedBody,
+                policy: {
+                    source,
+                    tier: state.tier || 'standard',
+                    payGoOnly: source === VERTEX_SOURCE && Boolean(state.paygoOnly),
+                    disableCacheWrite: state.cacheControl === CACHE_CONTROL.OFF,
+                },
+                signal: init?.signal ?? input?.signal,
+            });
+        } catch (error) {
+            if (preparedRecord) {
+                localUsageStore?.recordCompleted?.(preparedRecord.id, { status: 'failed', errorCode: 'NETWORK_ERROR' });
+                onUsageRecorded?.();
+            }
+            throw error;
+        }
+        if (!preparedRecord || !localUsageStore) return response;
+        return observeGoogleUsageResponse(response, {
+            isStream,
+            onUsage: usage => {
+                localUsageStore.recordCompleted(preparedRecord.id, {
+                    status: usage ? 'completed' : 'incomplete',
+                    usage,
+                    ...(usage ? {} : { errorCode: 'USAGE_METADATA_MISSING' }),
+                });
+                onUsageRecorded?.();
             },
-            signal: init?.signal ?? input?.signal,
+            onError: errorCode => {
+                localUsageStore.recordCompleted(preparedRecord.id, { status: 'failed', errorCode });
+                onUsageRecorded?.();
+            },
         });
     };
 }
@@ -253,12 +320,23 @@ export async function init() {
         await waitForVertexControls(10_000, localize);
         const runtimeFallback = await runtimeFallbackPromise;
         neutralBridgeRuntime = runtimeFallback.mode === 'neutral-host-bridge' ? runtimeFallback : null;
+        const localUsageStore = neutralBridgeRuntime ? createLocalUsageStore() : null;
+        const activeClient = neutralBridgeRuntime
+            ? createNeutralClient({
+                store: localUsageStore,
+                bridgeTransport: neutralBridgeRuntime.bridgeProbe?.capabilities?.transport || 'neutral-host-bridge',
+            })
+            : serverClient;
+        if (neutralBridgeRuntime) {
+            neutralBridgeRuntime.localUsageStore = localUsageStore;
+            neutralBridgeRuntime.client = activeClient;
+        }
         gemini4Host = await installGemini4HostCompatibility({ context });
 
         costContext = createCostContext({ getContext: () => globalThis.SillyTavern.getContext() });
         controller = createPayGoUi({
             context,
-            serverClient,
+            serverClient: activeClient,
             notifyError: message => notify('error', message),
             notifyWarning: message => notify('warning', message),
             logger: clientLogger,
@@ -274,7 +352,7 @@ export async function init() {
                 messageCostUi?.render();
             },
         });
-        openAiBridgeUi = createOpenAiBridgeUi({ context, serverClient, localize });
+        openAiBridgeUi = neutralBridgeRuntime ? null : createOpenAiBridgeUi({ context, serverClient, localize });
 
         messageCostUi = createMessageCostUi({
             getContext: () => globalThis.SillyTavern.getContext(),
@@ -288,13 +366,13 @@ export async function init() {
         messageCosts = createMessageCosts({
             getContext: () => globalThis.SillyTavern.getContext(),
             getChatId: costContext.getChatId,
-            serverClient,
+            serverClient: activeClient,
             onChange: () => messageCostUi.render(),
         });
         messageCostUi.render();
         costUi = createCostUi({
             context,
-            serverClient,
+            serverClient: activeClient,
             getChatId: costContext.getChatId,
             listConversations: costContext.listConversations,
             getPrices: costContext.getPrices,
@@ -315,8 +393,8 @@ export async function init() {
         publicApi = createPublicApi({
             mode: neutralBridgeRuntime ? 'neutral-host-bridge' : 'server',
             getState: controller.getState,
-            serverClient,
-            usageReader: serverClient,
+            serverClient: activeClient,
+            usageReader: activeClient,
             messageCosts,
             getVertexDefaults: () => globalThis.SillyTavern?.getContext?.()?.chatCompletionSettings ?? context.chatCompletionSettings,
             captureUsageContext: costContext.captureUsageContext,
@@ -324,40 +402,49 @@ export async function init() {
             localize,
         });
 
-        const transportTarget = baseFetch
-            ? { location: globalThis.location, fetch: baseFetch, SillyTavern: globalThis.SillyTavern }
-            : globalThis;
-        const requestHook = installRequestTransport({
-            context,
-            stateProvider: controller.getState,
-            serverClient,
-            origin: globalThis.location.origin,
-            target: transportTarget,
-            notifyError: message => notify('error', message),
-            notifyWarning: message => notify('warning', message),
-            logger: clientLogger,
-            localize,
-            captureUsageContext: costContext.captureUsageContext,
-            getUsagePrice: costContext.getUsagePrice,
-            messageCosts,
-            onPrepared: publicApi.emitPrepared,
-        });
-        if (baseFetch) {
-            activeFetch = neutralBridgeRuntime?.neutralTransport
-                ? createNeutralBridgeFetchWrapper({
-                    baseFetch: transportTarget.fetch,
-                    neutralTransport: neutralBridgeRuntime.neutralTransport,
-                    stateProvider: controller.getState,
-                    origin: globalThis.location.origin,
-                })
-                : transportTarget.fetch;
-        }
-
-        const eventName = context.eventTypes.CHAT_COMPLETION_SETTINGS_READY;
-        if (typeof context.eventSource.makeLast === 'function') {
-            context.eventSource.makeLast(eventName, requestHook);
+        if (neutralBridgeRuntime?.neutralTransport && baseFetch) {
+            // Pure-frontend neutral-host-bridge mode: bypass server-plugin /prepare hook completely
+            // and enforce PayGo policy + local usage ledger directly around the neutral bridge fetch.
+            activeFetch = createNeutralBridgeFetchWrapper({
+                baseFetch,
+                neutralTransport: neutralBridgeRuntime.neutralTransport,
+                stateProvider: controller.getState,
+                localUsageStore,
+                captureUsageContext: costContext.captureUsageContext,
+                getUsagePrice: costContext.getUsagePrice,
+                onPrepared: publicApi.emitPrepared,
+                onUsageRecorded: () => void messageCosts?.refresh({ retry: true }),
+                origin: globalThis.location.origin,
+            });
         } else {
-            context.eventSource.on(eventName, requestHook);
+            const transportTarget = baseFetch
+                ? { location: globalThis.location, fetch: baseFetch, SillyTavern: globalThis.SillyTavern }
+                : globalThis;
+            const requestHook = installRequestTransport({
+                context,
+                stateProvider: controller.getState,
+                serverClient,
+                origin: globalThis.location.origin,
+                target: transportTarget,
+                notifyError: message => notify('error', message),
+                notifyWarning: message => notify('warning', message),
+                logger: clientLogger,
+                localize,
+                captureUsageContext: costContext.captureUsageContext,
+                getUsagePrice: costContext.getUsagePrice,
+                messageCosts,
+                onPrepared: publicApi.emitPrepared,
+            });
+            if (baseFetch) {
+                activeFetch = transportTarget.fetch;
+            }
+
+            const eventName = context.eventTypes.CHAT_COMPLETION_SETTINGS_READY;
+            if (typeof context.eventSource.makeLast === 'function') {
+                context.eventSource.makeLast(eventName, requestHook);
+            } else {
+                context.eventSource.on(eventName, requestHook);
+            }
         }
 
         uninstallPublicApi = installPublicApi(globalThis, publicApi.api);

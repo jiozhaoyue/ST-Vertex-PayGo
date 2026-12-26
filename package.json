@@ -13,6 +13,7 @@
     "test": "node --test",
     "check:glue": "node scripts/check-glue-budget.mjs",
     "verify": "npm run check:glue && npm test",
+    "test:e2e:neutral": "node scripts/e2e-neutral-bridge.mjs",
     "preview:cost": "node scripts/preview-message-cost.mjs"
   },
   "devDependencies": {
